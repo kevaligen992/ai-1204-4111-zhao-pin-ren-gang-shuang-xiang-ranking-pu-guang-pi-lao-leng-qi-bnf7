@@ -95,6 +95,88 @@ SCHEMA_STATEMENTS = (
     CREATE INDEX IF NOT EXISTS idx_slate_audits_slate
     ON slate_slot_audits (slate_id, rank_position)
     """,
+    # M4 late-feedback intake: idempotent recommendation receipts (反馈回执) with the
+    # adjudicated cooldown snapshot embedded so receipt and result are issued atomically.
+    """
+    CREATE TABLE IF NOT EXISTS feedback_receipts (
+        receipt_id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        event_id INTEGER,
+        candidate_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        employer_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        event_ts REAL NOT NULL,
+        ingested_ts REAL NOT NULL,
+        anchor_ts REAL NOT NULL,
+        slate_id TEXT NOT NULL DEFAULT '',
+        receipt_verified INTEGER NOT NULL DEFAULT 0,
+        ownership_status TEXT NOT NULL DEFAULT 'not_referenced',
+        late_flag INTEGER NOT NULL DEFAULT 0,
+        lateness_seconds REAL NOT NULL DEFAULT 0.0,
+        decision_code TEXT NOT NULL,
+        decision_reason TEXT NOT NULL DEFAULT '',
+        rule_version TEXT NOT NULL DEFAULT '',
+        replay_consistent INTEGER NOT NULL DEFAULT 1,
+        cooldown_before_json TEXT NOT NULL DEFAULT '{}',
+        cooldown_after_json TEXT NOT NULL DEFAULT '{}',
+        employer_clearance_json TEXT NOT NULL DEFAULT '{}',
+        clearances_json TEXT NOT NULL DEFAULT '[]',
+        receipt_json TEXT NOT NULL DEFAULT '{}',
+        replayed INTEGER NOT NULL DEFAULT 0,
+        created_ts REAL NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_feedback_receipts_cand_job
+    ON feedback_receipts (candidate_id, job_id, created_ts)
+    """,
+    # Append-only adjudication evidence (迟到反馈记录口径依据): every intake ruling and
+    # its dual-timestamp basis is preserved for replay and audit.
+    """
+    CREATE TABLE IF NOT EXISTS feedback_decision_log (
+        decision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        receipt_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        candidate_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        employer_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        event_ts REAL NOT NULL,
+        ingested_ts REAL NOT NULL,
+        late_flag INTEGER NOT NULL DEFAULT 0,
+        decision_code TEXT NOT NULL,
+        rule_version TEXT NOT NULL,
+        basis_json TEXT NOT NULL DEFAULT '{}',
+        created_ts REAL NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_feedback_decision_log_receipt
+    ON feedback_decision_log (receipt_id)
+    """,
+    # Cooldown / employer-collateral clearance ledger: records each synchronized release
+    # so "清冷却时同步清雇主连带衰减" is observable and replayable.
+    """
+    CREATE TABLE IF NOT EXISTS fatigue_clearances (
+        clearance_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        receipt_id TEXT NOT NULL,
+        candidate_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        employer_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        anchor_event_ts REAL NOT NULL,
+        cleared_at_ts REAL NOT NULL,
+        before_state_json TEXT NOT NULL DEFAULT '{}',
+        after_state_json TEXT NOT NULL DEFAULT '{}',
+        reason_code TEXT NOT NULL,
+        created_ts REAL NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_fatigue_clearances_cand_emp
+    ON fatigue_clearances (candidate_id, employer_id, created_ts)
+    """,
 )
 
 
@@ -143,6 +225,9 @@ class BilateralDatabase:
             "quota_allocation_runs",
             "slate_issuances",
             "slate_slot_audits",
+            "feedback_receipts",
+            "feedback_decision_log",
+            "fatigue_clearances",
         )
         counts: dict[str, int] = {}
         with self.transaction() as conn:

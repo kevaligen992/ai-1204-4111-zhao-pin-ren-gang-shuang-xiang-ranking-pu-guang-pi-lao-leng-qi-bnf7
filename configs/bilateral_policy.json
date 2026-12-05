@@ -93,6 +93,12 @@
     "min_multiplier": 0.12,
     "click_recovery_bonus": 0.25
   },
+  "feedback": {
+    "rule_version": "late_feedback_event_time_replay_v1",
+    "lateness_tolerance_seconds": 1.0,
+    "accept_unreferenced_feedback": true,
+    "enforce_employer_clearance": true
+  },
   "quota": {
     "default_batch_budget": 12,
     "urgency_horizon_hours": 48.0,

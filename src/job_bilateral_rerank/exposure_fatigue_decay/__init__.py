@@ -6,6 +6,17 @@ from job_bilateral_rerank.exposure_fatigue_decay.contracts import (
     FatiguePolicy,
     JobFatigueAdjustment,
 )
+from job_bilateral_rerank.exposure_fatigue_decay.feedback_contracts import (
+    FeedbackIntakeError,
+    FeedbackIntakePolicy,
+    FeedbackReceipt,
+    FeedbackSubmission,
+    RULE_VERSION as LATE_FEEDBACK_RULE_VERSION,
+)
+from job_bilateral_rerank.exposure_fatigue_decay.feedback_intake import (
+    FeedbackIntakeService,
+    LateFeedbackAdjudicator,
+)
 from job_bilateral_rerank.exposure_fatigue_decay.service import ExposureFatigueDecayService
 
 __all__ = [
@@ -13,5 +24,12 @@ __all__ = [
     "ExposureEventRecord",
     "ExposureFatigueDecayService",
     "FatiguePolicy",
+    "FeedbackIntakeError",
+    "FeedbackIntakePolicy",
+    "FeedbackIntakeService",
+    "FeedbackReceipt",
+    "FeedbackSubmission",
     "JobFatigueAdjustment",
+    "LATE_FEEDBACK_RULE_VERSION",
+    "LateFeedbackAdjudicator",
 ]

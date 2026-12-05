@@ -13,6 +13,10 @@ from typing import Any, Sequence
 
 from job_bilateral_rerank.core.bilateral_db import BilateralDatabase, load_policy_config
 from job_bilateral_rerank.exposure_fatigue_decay.contracts import ExposureEventRecord
+from job_bilateral_rerank.exposure_fatigue_decay.feedback_contracts import (
+    FeedbackIntakeError,
+    FeedbackSubmission,
+)
 from job_bilateral_rerank.match_outcome_ledger.contracts import (
     CandidateRequestSpec,
     JobCandidateListing,
@@ -222,6 +226,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--event-type", required=True, choices=("impression", "skip", "click", "apply"))
     p_exp.add_argument("--event-ts", type=float, default=None)
 
+    p_fb = sub.add_parser(
+        "feedback",
+        help="Submit a feedback report through the late-feedback intake (receipt + cooldown result).",
+    )
+    p_fb.add_argument("--candidate-id", required=True)
+    p_fb.add_argument("--job-id", required=True)
+    p_fb.add_argument("--employer-id", required=True)
+    p_fb.add_argument("--event-type", default="click", choices=("impression", "skip", "click", "apply"))
+    p_fb.add_argument("--event-ts", type=float, default=None, help="True event time (out-of-order safe).")
+    p_fb.add_argument("--slate-id", "--receipt-id", dest="slate_id", default="",
+                      help="Issued recommendation receipt/document to verify ownership against.")
+    p_fb.add_argument("--idempotency-key", default="", help="Retry dedup key (same key replays the receipt).")
+    p_fb.add_argument("--received-ts", type=float, default=None, help="Ingestion wall-clock time.")
+    p_fb.add_argument("--evaluate-ts", "--now-ts", dest="evaluate_ts", type=float, default=None,
+                      help="Cooldown evaluation anchor (defaults to end of known event stream).")
+
+    p_rcpt = sub.add_parser("feedback-receipt", help="Fetch a persisted feedback receipt and replay verification.")
+    p_rcpt.add_argument("--receipt-id", default=None)
+    p_rcpt.add_argument("--idempotency-key", default=None)
+
     sub.add_parser("quota-status", help="Inspect current cold-start employer quota ledger.")
     sub.add_parser("reconcile", help="Reconcile slate ledger, fatigue impressions, and quota balances.")
     return parser
@@ -274,6 +298,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         written = service.record_feedback_event(event)
         print(json.dumps({"written": written, "candidate_id": event.candidate_id, "job_id": event.job_id}))
+        return 0
+
+    if args.command == "feedback":
+        submission = FeedbackSubmission(
+            candidate_id=args.candidate_id,
+            job_id=args.job_id,
+            employer_id=args.employer_id,
+            event_type=args.event_type,
+            event_ts=float(args.event_ts if args.event_ts is not None else time.time()),
+            slate_id=args.slate_id or "",
+            idempotency_key=args.idempotency_key or "",
+            received_ts=args.received_ts,
+            evaluate_ts=args.evaluate_ts,
+        )
+        try:
+            receipt = service.submit_feedback(submission)
+        except FeedbackIntakeError as exc:
+            print(
+                json.dumps(
+                    {"error": exc.code, "code": exc.code, "detail": str(exc)},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 1
+        payload = receipt.to_dict()
+        payload["replay_verification"] = service.verify_feedback_receipt(receipt.receipt_id)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "feedback-receipt":
+        receipt = service.get_feedback_receipt(
+            receipt_id=args.receipt_id,
+            idempotency_key=args.idempotency_key,
+        )
+        if receipt is None:
+            print(json.dumps({"error": "receipt_not_found", "receipt_id": args.receipt_id,
+                              "idempotency_key": args.idempotency_key}, ensure_ascii=False, indent=2))
+            return 2
+        payload = receipt.to_dict()
+        payload["replay_verification"] = service.verify_feedback_receipt(receipt.receipt_id)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "quota-status":

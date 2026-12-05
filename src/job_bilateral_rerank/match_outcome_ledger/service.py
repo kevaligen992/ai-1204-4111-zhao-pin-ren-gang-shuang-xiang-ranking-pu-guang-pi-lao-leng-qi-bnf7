@@ -8,6 +8,10 @@ from typing import Any, Iterable
 from job_bilateral_rerank.core.bilateral_db import BilateralDatabase, load_policy_config
 from job_bilateral_rerank.employer_quota_booster.service import EmployerQuotaBoosterService
 from job_bilateral_rerank.exposure_fatigue_decay.contracts import ExposureEventRecord
+from job_bilateral_rerank.exposure_fatigue_decay.feedback_contracts import (
+    FeedbackReceipt,
+    FeedbackSubmission,
+)
 from job_bilateral_rerank.exposure_fatigue_decay.service import ExposureFatigueDecayService
 from job_bilateral_rerank.fairness_slot_rerank.service import FairnessSlotRerankService
 from job_bilateral_rerank.match_outcome_ledger.contracts import (
@@ -72,8 +76,73 @@ class MatchOutcomeLedgerService:
         )
 
     def record_feedback_event(self, event: ExposureEventRecord) -> int:
-        """Record candidate click, apply, or skip feedback into M4 fatigue tracker."""
+        """Record candidate click, apply, or skip feedback into M4 fatigue tracker.
+
+        Legacy raw entry: inserts the event only and returns the inserted row count.
+        For the receipt/cooldown contract with ownership verification and idempotent
+        adjudication use :meth:`submit_feedback`.
+        """
         return self.fatigue_service.record_event(event)
+
+    def submit_feedback(self, submission: FeedbackSubmission) -> FeedbackReceipt:
+        """Rich feedback entry: verify receipt ownership, account idempotently under
+        concurrency, adjudicate out-of-order arrival, and return the receipt with the
+        consistent cooldown result and synchronized employer clearance evidence."""
+        return self.fatigue_service.submit_feedback(submission)
+
+    def submit_feedback_event(
+        self,
+        event: ExposureEventRecord,
+        *,
+        idempotency_key: str = "",
+        received_ts: float | None = None,
+        evaluate_ts: float | None = None,
+    ) -> FeedbackReceipt:
+        """Rich feedback entry for callers holding an ``ExposureEventRecord``."""
+        return self.fatigue_service.submit_feedback_event(
+            event,
+            idempotency_key=idempotency_key,
+            received_ts=received_ts,
+            evaluate_ts=evaluate_ts,
+        )
+
+    def get_feedback_receipt(
+        self,
+        *,
+        receipt_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> FeedbackReceipt | None:
+        """Fetch a persisted feedback receipt (retry reconciliation)."""
+        return self.fatigue_service.get_feedback_receipt(
+            receipt_id=receipt_id,
+            idempotency_key=idempotency_key,
+        )
+
+    def verify_feedback_receipt(self, receipt_id: str) -> dict[str, Any]:
+        """Replay the event log and verify receipt/cooldown result consistency."""
+        return self.fatigue_service.verify_feedback_receipt(receipt_id)
+
+    def list_feedback_decisions(self, receipt_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        """Return append-only late-feedback adjudication evidence (裁定依据)."""
+        return self.fatigue_service.list_feedback_decisions(receipt_id=receipt_id, limit=limit)
+
+    def list_fatigue_clearances(self, candidate_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        """Return synchronized job-cooldown / employer-spillover clearance ledger."""
+        return self.fatigue_service.list_fatigue_clearances(candidate_id=candidate_id, limit=limit)
+
+    def feedback_policy_ruling(self) -> dict[str, Any]:
+        """Return the system's late-feedback adjudication standard (记录口径) and evidence layout."""
+        return self.fatigue_service.feedback_policy_ruling()
+
+    # Descriptive aliases for the rich feedback entry.
+    def record_feedback_receipt(self, submission: FeedbackSubmission) -> FeedbackReceipt:
+        return self.submit_feedback(submission)
+
+    def record_feedback(self, submission: FeedbackSubmission) -> FeedbackReceipt:
+        return self.submit_feedback(submission)
+
+    def intake_feedback(self, submission: FeedbackSubmission) -> FeedbackReceipt:
+        return self.submit_feedback(submission)
 
     def reconcile_ledger(self) -> ReconciliationAuditReport:
         """Run conservation and integrity reconciliation across M4, M5, and M7."""

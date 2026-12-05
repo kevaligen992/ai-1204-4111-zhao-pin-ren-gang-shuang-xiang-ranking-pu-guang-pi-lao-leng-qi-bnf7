@@ -56,6 +56,8 @@ class JobFatigueAdjustment:
     recent_job_impressions: int
     recent_employer_impressions: int
     effective_exposure_load: float
+    employer_recovery_anchor_ts: float = -1.0
+    employer_spillover_cleared_load: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +70,12 @@ class JobFatigueAdjustment:
             "recent_job_impressions": self.recent_job_impressions,
             "recent_employer_impressions": self.recent_employer_impressions,
             "effective_exposure_load": round(self.effective_exposure_load, 6),
+            "employer_recovery_anchor_ts": (
+                round(self.employer_recovery_anchor_ts, 6)
+                if self.employer_recovery_anchor_ts >= 0.0
+                else None
+            ),
+            "employer_spillover_cleared_load": round(self.employer_spillover_cleared_load, 6),
         }
 
 

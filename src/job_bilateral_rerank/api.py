@@ -11,11 +11,15 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from job_bilateral_rerank import __version__
 from job_bilateral_rerank.core.bilateral_db import BilateralDomainError
 from job_bilateral_rerank.exposure_fatigue_decay.contracts import ExposureEventRecord
+from job_bilateral_rerank.exposure_fatigue_decay.feedback_contracts import (
+    FeedbackIntakeError,
+    FeedbackSubmission,
+)
 from job_bilateral_rerank.match_outcome_ledger.contracts import (
     CandidateRequestSpec,
     JobCandidateListing,
@@ -28,7 +32,11 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and SQLite WAL status check"},
     {"method": "GET", "path": "/routes", "summary": "List available JSON API routes"},
     {"method": "POST", "path": "/api/rerank", "summary": "Run bilateral rerank, fatigue decay, and quota commit"},
-    {"method": "POST", "path": "/api/exposure/record", "summary": "Record candidate impression/skip/click/apply event"},
+    {"method": "POST", "path": "/api/exposure/record", "summary": "Record candidate impression/skip/click/apply event (single feedback returns receipt+cooldown)"},
+    {"method": "POST", "path": "/api/feedback", "summary": "Submit verified late/out-of-order feedback with idempotent receipt and adjudicated cooldown result"},
+    {"method": "POST", "path": "/api/feedback/record", "summary": "Alias of POST /api/feedback for the feedback accounting entry"},
+    {"method": "GET", "path": "/api/feedback/receipt", "summary": "Fetch a feedback receipt by receipt_id or idempotency_key"},
+    {"method": "GET", "path": "/api/feedback/policy", "summary": "Describe the adjudicated late-feedback recording policy and evidence tables"},
     {"method": "GET", "path": "/api/quota", "summary": "Inspect cold-start guaranteed quota ledger status"},
     {"method": "POST", "path": "/api/quota", "summary": "Allocate conserved cold-start batch budget via Hamilton method"},
     {"method": "GET", "path": "/api/reconcile", "summary": "Reconcile slate ledger, fatigue impressions, and quota balances"},
@@ -68,7 +76,19 @@ def handle_request(
         report = service.reconcile_ledger()
         return (HTTPStatus.OK, report.to_dict())
 
-    if verb == "POST" and path in {"/api/rerank", "/api/exposure/record", "/api/quota"}:
+    if verb == "GET" and path == "/api/feedback/receipt":
+        return _handle_feedback_receipt(service, raw_path)
+
+    if verb == "GET" and path == "/api/feedback/policy":
+        return (HTTPStatus.OK, {"policy": service.feedback_policy_ruling()})
+
+    if verb == "POST" and path in {
+        "/api/rerank",
+        "/api/exposure/record",
+        "/api/feedback",
+        "/api/feedback/record",
+        "/api/quota",
+    }:
         try:
             payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -81,8 +101,15 @@ def handle_request(
                 return _handle_rerank(service, payload)
             if path == "/api/exposure/record":
                 return _handle_exposure_record(service, payload)
+            if path in {"/api/feedback", "/api/feedback/record"}:
+                return _handle_feedback_submission(service, payload)
             if path == "/api/quota":
                 return _handle_quota_plan(service, payload)
+        except FeedbackIntakeError as exc:
+            return (
+                HTTPStatus(exc.http_status),
+                {"error": exc.code, "code": exc.code, "detail": str(exc)},
+            )
         except (KeyError, TypeError, ValueError, BilateralDomainError) as exc:
             return (HTTPStatus.BAD_REQUEST, {"error": "domain_validation_error", "detail": str(exc)})
 
@@ -125,6 +152,38 @@ def _handle_rerank(service: MatchOutcomeLedgerService, payload: dict[str, Any]) 
     return (HTTPStatus.OK, outcome.to_dict())
 
 
+def _feedback_response_body(
+    receipt: Any,
+    candidate_summary: Any = None,
+) -> dict[str, Any]:
+    """Shape the unified feedback response: receipt envelope plus flat cooldown aliases,
+    guaranteeing the top-level cooldown fields are exactly the receipt snapshot."""
+    body: dict[str, Any] = {
+        "written": receipt.inserted_count,
+        "receipt": receipt.to_dict(),
+        "receipt_id": receipt.receipt_id,
+        "idempotency_key": receipt.idempotency_key,
+        "replayed": receipt.replayed,
+        "late": receipt.late,
+        "decision": receipt.decision,
+        "decision_code": receipt.decision_code,
+        "adjudication": receipt.decision,
+        "cooldown_result": receipt.cooldown_result,
+        "cooldown": receipt.cooldown_result,
+        "cooldown_status": receipt.cooldown_result,
+        "in_cooldown": receipt.in_cooldown,
+        "cooldown_remaining_hours": receipt.cooldown_remaining_hours,
+        "fatigue_multiplier": receipt.fatigue_multiplier,
+        "employer_clearance": receipt.employer_clearance,
+        "clearances": list(receipt.clearances),
+        "receipt_verified": receipt.receipt_verified,
+        "consistent": receipt.consistent,
+    }
+    if candidate_summary is not None:
+        body["candidate_summary"] = candidate_summary.to_dict()
+    return body
+
+
 def _handle_exposure_record(
     service: MatchOutcomeLedgerService,
     payload: dict[str, Any],
@@ -145,17 +204,61 @@ def _handle_exposure_record(
         written = service.fatigue_service.record_batch(records)
         return (HTTPStatus.OK, {"written": written})
 
-    event = ExposureEventRecord(
-        candidate_id=str(payload["candidate_id"]),
-        job_id=str(payload["job_id"]),
-        employer_id=str(payload["employer_id"]),
-        event_type=str(payload["event_type"]),
-        event_ts=float(payload.get("event_ts", time.time())),
-        slate_id=str(payload.get("slate_id", "")),
+    # Single feedback report: route through the late-feedback intake so that
+    # document ownership is verified, accounting is idempotent/concurrency-safe,
+    # and the caller receives the recommendation receipt + adjudicated cooldown.
+    submission = FeedbackSubmission.from_dict(payload)
+    receipt = service.submit_feedback(submission)
+    summary = service.fatigue_service.get_candidate_summary(
+        submission.candidate_id,
+        receipt.anchor_ts,
     )
-    written = service.record_feedback_event(event)
-    summary = service.fatigue_service.get_candidate_summary(event.candidate_id, event.event_ts)
-    return (HTTPStatus.OK, {"written": written, "candidate_summary": summary.to_dict()})
+    return (HTTPStatus.OK, _feedback_response_body(receipt, summary))
+
+
+def _handle_feedback_submission(
+    service: MatchOutcomeLedgerService,
+    payload: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    submission = FeedbackSubmission.from_dict(payload)
+    receipt = service.submit_feedback(submission)
+    return (HTTPStatus.OK, _feedback_response_body(receipt))
+
+
+def _handle_feedback_receipt(
+    service: MatchOutcomeLedgerService,
+    raw_path: str,
+) -> tuple[int, dict[str, Any]]:
+    query = parse_qs(urlparse(raw_path).query)
+    receipt_id = (query.get("receipt_id") or query.get("receipt") or [""])[0] or None
+    idempotency_key = (
+        query.get("idempotency_key") or query.get("key") or query.get("request_id") or [""]
+    )[0] or None
+    if not receipt_id and not idempotency_key:
+        return (
+            HTTPStatus.BAD_REQUEST,
+            {
+                "error": "missing_receipt_lookup",
+                "detail": "Provide receipt_id or idempotency_key query parameter",
+            },
+        )
+    receipt = service.get_feedback_receipt(
+        receipt_id=receipt_id,
+        idempotency_key=idempotency_key,
+    )
+    if receipt is None:
+        return (
+            HTTPStatus.NOT_FOUND,
+            {
+                "error": "receipt_not_found",
+                "code": "receipt_not_found",
+                "detail": f"No feedback receipt for receipt_id={receipt_id!r} key={idempotency_key!r}",
+            },
+        )
+    consistency = service.verify_feedback_receipt(receipt.receipt_id)
+    body = _feedback_response_body(receipt)
+    body["replay_verification"] = consistency
+    return (HTTPStatus.OK, body)
 
 
 def _handle_quota_plan(service: MatchOutcomeLedgerService, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:

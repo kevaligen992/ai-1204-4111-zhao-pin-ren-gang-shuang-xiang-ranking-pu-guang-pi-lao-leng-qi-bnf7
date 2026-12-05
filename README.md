@@ -40,6 +40,26 @@ PYTHONPATH=src python3 -m job_bilateral_rerank.cli demo
 PYTHONPATH=src python3 -m job_bilateral_rerank.cli degraded
 ```
 
+### 迟到投递点击的回执与冷却裁定（TRAP-51）
+
+点击因网络延迟晚于后续跳过入库时，反馈入口按双时间轴口径处理：`event_ts` 归位并重放决定冷却（回放一致），`ingested_ts` 留痕；携带的推荐回执 `slate_id` 会核验归属防伪造；同键重试/并发只入账一次；裁定解除冷却时同步清理同雇主连带衰减，并落裁定依据。
+
+```bash
+# 先有推荐单 slate_id（/api/rerank 返回）与已入库的跳过，再提交迟到点击
+PYTHONPATH=src python3 -m job_bilateral_rerank.cli feedback \
+  --db /tmp/bilateral.sqlite3 \
+  --candidate-id cand_lin_rec --job-id job_est_rec_01 --employer-id emp_nebula_rec \
+  --event-type click --event-ts 1764822300.0 \
+  --slate-id demo_slate_round_1 --idempotency-key click-retry-001 \
+  --evaluate-ts 1764822600.0
+
+# 重试返回同一 receipt_id 且 replayed=true；查询回执附带重放一致性核验
+PYTHONPATH=src python3 -m job_bilateral_rerank.cli feedback-receipt \
+  --db /tmp/bilateral.sqlite3 --idempotency-key click-retry-001
+```
+
+HTTP 等价入口为 `POST /api/feedback`（或对 `POST /api/exposure/record` 提交单条反馈），响应同时包含 `receipt` 与 `cooldown_result`；`GET /api/feedback/policy` 可查看裁定口径。
+
 ### 3. 启动 HTTP JSON 服务
 
 ```bash
@@ -59,7 +79,10 @@ docker compose up --build
 | `GET` | `/healthz` | 服务存活与 SQLite WAL 状态检查 |
 | `GET` | `/routes` | 列出所有可用 JSON 路由 |
 | `POST` | `/api/rerank` | 执行双向精排重排并可选提交疲劳与配额状态 |
-| `POST` | `/api/exposure/record` | 写入单条或批量曝光/跳过/点击/投递交互事件 |
+| `POST` | `/api/exposure/record` | 写入单条或批量曝光/跳过/点击/投递交互事件；单条反馈走 TRAP-51 入账入口，返回推荐回执与冷却结果 |
+| `POST` | `/api/feedback` | 乱序迟到反馈富入口：单据归属核验、幂等并发入账、事件时刻重放裁定、回执+冷却结果+雇主连带衰减清理 |
+| `GET` | `/api/feedback/receipt` | 按 `receipt_id`/`idempotency_key` 查询回执并返回重放一致性核验 |
+| `GET` | `/api/feedback/policy` | 查看系统裁定的迟到反馈记录口径（`late_feedback_event_time_replay_v1`） |
 | `GET` | `/api/quota` | 查询冷启岗位保量曝光账本余额与达成率 |
 | `POST` | `/api/quota` | 按最大余数法分配并落盘守恒整数曝光预算 |
 | `GET` | `/api/reconcile` | 核对推荐单审计记录、曝光表与冷启配额账本一致性 |
